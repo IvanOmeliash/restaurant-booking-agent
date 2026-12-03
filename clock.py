@@ -34,4 +34,6 @@ def booking_datetime_today(booking_time: str) -> datetime:
 def booking_time_passed(booking_time: str, now: datetime | None = None) -> bool:
     """True if today's booking time in London is already in the past."""
     now = now or london_now()
-    return now > booking_datetime_today(booking_time)
+    h, m = map(int, booking_time.split(":"))
+    booking_dt = now.replace(hour=h, minute=m, second=0, microsecond=0)
+    return now > booking_dt

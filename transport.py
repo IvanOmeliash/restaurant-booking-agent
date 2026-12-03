@@ -295,3 +295,208 @@ class TelethonTransport:
 
     def close(self) -> None:
         self._run(self.client.disconnect())
+
+
+
+
+# ---------------------------------------------------------------------------
+# BotTransport (live mode as a Telegram BOT via python-telegram-bot).
+#
+# Why python-telegram-bot: it is the most mature asyncio library for bots on
+# Python 3.11+ (handlers, polling, chat actions, voice notes) and much simpler
+# for bot tokens than Telethon, which stays untouched for the user-account mode.
+#
+# A bot CANNOT message first: the manager must open the bot and press /start.
+# Flow: /start -> wait_for_start() returns -> agent sends its LLM-written opening
+# message -> normal conversation. /start itself is never passed to the agent.
+# ---------------------------------------------------------------------------
+
+BUSY_REPLY = ("Hello! A booking conversation is already in progress right now -- "
+              "please try again in a little while. Thank you!")
+
+
+class BotTransport:
+    def __init__(self, bot_token: str, allowed_username: str = "",
+                 batch_silence_s: float = 4.0, out=print, voice_engine=None):
+        if not bot_token:
+            raise ValueError("BotTransport refuses to start: BOT_TOKEN is empty")
+        self.bot_token = bot_token          # NEVER printed or logged
+        self.allowed_username = (allowed_username or "").lstrip("@")
+        if not self.allowed_username:
+            out("[bot] WARNING: ALLOWED_USERNAME is empty -- anyone who presses /start "
+                "can start a booking session.")
+        self.batch_silence_s = batch_silence_s
+        self._out = out
+        self._voice = voice_engine
+        self._q: queue.Queue[tuple] = queue.Queue()
+        self._active_chat_id: int | None = None
+        self._app = None
+        self._loop = None
+        self._loop_ready = threading.Event()
+        self._stop = threading.Event()
+        self.last_batch_voice = False
+        self.eof = False
+        # observable side effects (also used by offline tests)
+        self.sent_log: list[tuple[int, str]] = []
+        self.busy_replies: list[int] = []
+        self.rejected: list[tuple[int, str]] = []
+
+    # -- incoming message handling (pure logic, unit-testable offline) -------
+    def _handle_incoming(self, chat_id: int, username: str, text: str | None,
+                         voice: bool = False) -> None:
+        if (text or "").strip() == "/start":
+            if self._active_chat_id is not None:
+                self.busy_replies.append(chat_id)
+                self._safe_send_text(chat_id, BUSY_REPLY)
+                return
+            if self.allowed_username and username != self.allowed_username:
+                self.rejected.append((chat_id, username))
+                self._out(f"[bot] /start from @{username or chat_id} rejected "
+                          f"(ALLOWED_USERNAME=@{self.allowed_username})")
+                return
+            self._active_chat_id = chat_id
+            self._q.put(("start", chat_id))
+            return
+        if chat_id != self._active_chat_id:
+            return  # only the active session chat is served
+        self._q.put(("voice_msg" if voice else "msg", chat_id, text or ""))
+
+    def wait_for_start(self, timeout: float | None = None) -> None:
+        """Block until the manager presses /start. The agent sends nothing before."""
+        self._out("[bot] waiting for /start from the manager... (the agent will begin "
+                  "the conversation only after that)")
+        deadline = None if timeout is None else time.monotonic() + timeout
+        while True:
+            remaining = None if deadline is None else deadline - time.monotonic()
+            if remaining is not None and remaining <= 0:
+                raise TimeoutError("no /start received")
+            try:
+                ev = self._q.get(timeout=remaining)
+            except queue.Empty:
+                raise TimeoutError("no /start received")
+            if ev[0] == "start":
+                self._out(f"[bot] /start received (chat {ev[1]}); conversation begins.")
+                return
+            # anything else before /start is ignored
+
+    def end_session(self) -> None:
+        self._active_chat_id = None
+
+    # -- Transport interface --------------------------------------------------
+    def send(self, text: str) -> None:
+        self._safe_send_text(self._active_chat_id, text)
+
+    def send_typing(self, seconds: float) -> None:
+        self._safe_send_action(self._active_chat_id, "typing", seconds)
+
+    def send_voice(self, text: str) -> None:
+        if self._voice is None:
+            raise RuntimeError("voice engine not configured")
+        ogg = self._voice.synthesize_ogg(text)
+        self._safe_send_voice(self._active_chat_id, str(ogg))
+
+    def receive_batch(self, timeout: float) -> list[str]:
+        msgs: list[str] = []
+        voice = False
+        deadline = time.monotonic() + timeout
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            try:
+                ev = self._q.get(timeout=remaining)
+            except queue.Empty:
+                break
+            if ev[0] == "start":
+                continue  # session start marker, not manager text
+            if ev[0] in ("msg", "voice_msg"):
+                if ev[0] == "voice_msg":
+                    voice = True
+                msgs.append(ev[2])
+                while True:  # batching: collect until short silence
+                    try:
+                        nxt = self._q.get(timeout=self.batch_silence_s)
+                    except queue.Empty:
+                        break
+                    if nxt[0] in ("msg", "voice_msg"):
+                        if nxt[0] == "voice_msg":
+                            voice = True
+                        msgs.append(nxt[2])
+                break
+        self.last_batch_voice = voice
+        return msgs
+
+    def close(self) -> None:
+        self._stop.set()
+        if self._app is not None and self._loop is not None:
+            try:
+                import asyncio
+                asyncio.run_coroutine_threadsafe(self._app.shutdown(), self._loop).result(timeout=10)
+            except Exception:
+                pass
+
+    # -- sending helpers (recorded for tests; sent for real when polling) -----
+    def _safe_send_text(self, chat_id, text: str) -> None:
+        if chat_id is None:
+            return
+        self.sent_log.append((chat_id, text))
+        if self._loop is not None and self._app is not None:
+            import asyncio
+            asyncio.run_coroutine_threadsafe(
+                self._app.bot.send_message(chat_id=chat_id, text=text), self._loop)
+
+    def _safe_send_action(self, chat_id, action: str, seconds: float) -> None:
+        if chat_id is None or self._loop is None or self._app is None:
+            return
+        import asyncio
+        async def _t():
+            await self._app.bot.send_chat_action(chat_id=chat_id, action=action)
+            await asyncio.sleep(seconds)
+        asyncio.run_coroutine_threadsafe(_t(), self._loop)
+
+    def _safe_send_voice(self, chat_id, ogg_path: str) -> None:
+        if chat_id is None:
+            return
+        self.sent_log.append((chat_id, f"[voice note file] {ogg_path}"))
+        if self._loop is not None and self._app is not None:
+            import asyncio
+            asyncio.run_coroutine_threadsafe(
+                self._app.bot.send_voice(chat_id=chat_id, voice=open(ogg_path, "rb")),
+                self._loop)
+
+    # -- real polling (only started in --mode bot) -----------------------------
+    def start_polling(self) -> None:
+        import asyncio
+        from telegram.ext import Application, MessageHandler, filters
+        self._app = Application.builder().token(self.bot_token).build()
+
+        async def _on_update(update, context):
+            msg = update.message
+            if msg is None or msg.chat is None:
+                return
+            username = msg.from_user.username if msg.from_user else ""
+            if msg.voice and self._voice is not None:
+                f = await context.bot.get_file(msg.voice.file_id)
+                path = await f.download_to_drive()
+                transcript = self._voice.transcribe(str(path))
+                if not transcript.strip():
+                    transcript = UNCLEAR_MARK
+                self._handle_incoming(msg.chat_id, username,
+                                      format_voice_transcript(transcript), voice=True)
+            else:
+                self._handle_incoming(msg.chat_id, username, msg.text or "")
+
+        self._app.add_handler(MessageHandler(filters.ALL, _on_update))
+
+        def _run():
+            async def _main():
+                self._loop = asyncio.get_running_loop()
+                await self._app.initialize()
+                await self._app.start()
+                await self._app.updater.start_polling(allowed_updates=["message"])
+                self._loop_ready.set()
+                await self._stop.wait()
+            asyncio.run(_main())
+
+        threading.Thread(target=_run, daemon=True).start()
+        self._loop_ready.wait(timeout=30)

@@ -60,6 +60,32 @@ of silence, then `failed`; live mode refuses to run when `TARGET_USERNAME` is em
    `booking_agent.session` (gitignored). Test against a **second account you own**,
    never a real restaurant.
 
+## Bot mode (no user account / phone number needed)
+
+`--mode bot` runs the agent as a Telegram **bot** via `python-telegram-bot`
+(chosen because it is the most mature asyncio bot library for Python 3.11+ and
+simplest with bot tokens; the Telethon user-account mode above is untouched).
+
+1. In Telegram, open **@BotFather**, send `/newbot`, pick a name, and copy the
+   token into `.env` as `BOT_TOKEN` (never printed or logged by this project).
+   Optionally set `ALLOWED_USERNAME` to restrict who may press Start (empty =
+   anyone; a warning is printed).
+2. `py main.py --mode bot` — prints `waiting for /start...` and sends nothing until
+   then.
+3. From a **second Telegram account** (the "manager"), open your bot and press
+   **Start**. The agent then begins the conversation itself with its LLM-written
+   opening message (table for 2 at `BOOKING_TIME` today, London).
+
+**Limitation (honest):** a bot *cannot* message a user first — Telegram forbids it.
+The manager must press Start; only then can the agent open the conversation. This
+is the standard, documented workaround. While a session is active, another /start
+gets a polite "already in progress" reply; after the session ends
+(CONFIRMED/FAILED/timeout) a new /start starts a fresh one. All other rules are
+unchanged: FACTS-only, need_info via the console operator, flexibility and
+unanswered-question guards, 20-turn cap, one follow-up after the reply timeout,
+batching, typing action, decision logs, passed-booking-time refusal, and the
+optional voice notes (`VOICE_ENABLED=true`).
+
 ## Tests
 
 ```bash

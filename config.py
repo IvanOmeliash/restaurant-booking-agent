@@ -44,6 +44,8 @@ class Config:
     stt_model: str
     tts_model: str
     tts_voice: str
+    bot_token: str
+    allowed_username: str
 
 
 def _parse_bool(raw: str, default: bool) -> bool:
@@ -98,6 +100,8 @@ def load_config(env_file: str | Path = ".env", mode: str = "dry") -> Config:
         stt_model=os.getenv("STT_MODEL", "gemini-4-hydrogen"),
         tts_model=os.getenv("TTS_MODEL", "gemini-3.8-flash-tts"),
         tts_voice=os.getenv("TTS_VOICE", "Kore"),
+        bot_token=os.getenv("BOT_TOKEN", ""),
+        allowed_username=os.getenv("ALLOWED_USERNAME", "").strip().lstrip("@"),
     )
     if cfg.party_size < 1:
         raise ConfigError("PARTY_SIZE must be >= 1")

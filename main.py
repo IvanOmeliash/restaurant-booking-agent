@@ -93,7 +93,7 @@ def check_persona_outcome(cfg, name: str, status: str, agent) -> tuple[bool, lis
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="Autonomous restaurant-booking Telegram agent")
-    ap.add_argument("--mode", choices=["dry", "sim", "live"], default="dry")
+    ap.add_argument("--mode", choices=["dry", "sim", "live", "bot"], default="dry")
     ap.add_argument("--persona", default="friendly",
                     help="sim mode persona name, or 'all' to run every persona")
     ap.add_argument("--env", default=".env")
@@ -183,6 +183,29 @@ def main(argv=None) -> int:
             return 0 if all(ok for ok, _, _ in results.values()) else 1
         ok = results[names[0]][0]
         return 0 if ok else 1
+
+    if cfg.mode == "bot":
+        from transport import BotTransport
+        if not cfg.bot_token:
+            print("CONFIG ERROR: --mode bot requires BOT_TOKEN in .env "
+                  "(create a bot with @BotFather).", file=sys.stderr)
+            return 2
+        if not cfg.gemini_api_key:
+            print("ERROR: bot mode talks to real Telegram and requires GEMINI_API_KEY "
+                  "(the stub LLM is forbidden on real Telegram).", file=sys.stderr)
+            return 2
+        print("=== BOT MODE: waiting for the manager to press /start ===")
+        transport = BotTransport(cfg.bot_token, cfg.allowed_username,
+                                 batch_silence_s=cfg.batch_silence_s,
+                                 voice_engine=maybe_voice_engine(cfg))
+        transport.start_polling()
+        try:
+            transport.wait_for_start()   # agent sends nothing before /start
+            status = run_one(cfg, transport)
+        finally:
+            transport.end_session()      # a new /start may begin a new session
+            transport.close()
+        return 0 if status == "CONFIRMED" else 1
 
     if cfg.mode == "live":
         from transport import TelethonTransport
