@@ -335,6 +335,7 @@ class BotTransport:
         self._loop_ready = threading.Event()
         self._stop = threading.Event()
         self.last_batch_voice = False
+        self.start_in_batch = False
         self.eof = False
         # observable side effects (also used by offline tests)
         self.sent_log: list[tuple[int, str]] = []
@@ -342,9 +343,19 @@ class BotTransport:
         self.rejected: list[tuple[int, str]] = []
 
     # -- incoming message handling (pure logic, unit-testable offline) -------
+    @staticmethod
+    def _is_start_command(text: str | None) -> bool:
+        """'/start', '/start <payload>', '/start@BotName', '/start@BotName payload',
+        any case -- all count as the start command. Payload is discarded."""
+        t = (text or "").strip()
+        if not t:
+            return False
+        first = t.split()[0].lower()
+        return first == "/start" or first.startswith("/start@")
+
     def _handle_incoming(self, chat_id: int, username: str, text: str | None,
                          voice: bool = False) -> None:
-        if (text or "").strip() == "/start":
+        if self._is_start_command(text):
             if self._active_chat_id is not None:
                 self.busy_replies.append(chat_id)
                 self._safe_send_text(chat_id, BUSY_REPLY)
@@ -408,7 +419,8 @@ class BotTransport:
             except queue.Empty:
                 break
             if ev[0] == "start":
-                continue  # session start marker, not manager text
+                self.start_in_batch = True   # surfaced to the agent loop, never as text
+                continue
             if ev[0] in ("msg", "voice_msg"):
                 if ev[0] == "voice_msg":
                     voice = True
@@ -462,8 +474,19 @@ class BotTransport:
     # -- real polling (only started in --mode bot) -----------------------------
     def start_polling(self) -> None:
         import asyncio
-        from telegram.ext import Application, MessageHandler, filters
+        from telegram.ext import Application, CommandHandler, MessageHandler, filters
         self._app = Application.builder().token(self.bot_token).build()
+
+        async def _on_start(update, context):
+            # CommandHandler("start") matches /start, /start <payload>, /start@Bot ...
+            # the payload is deliberately NOT forwarded to the agent
+            msg = update.message
+            if msg is None or msg.chat is None:
+                return
+            username = msg.from_user.username if msg.from_user else ""
+            print(f"[bot] update: chat={msg.chat_id} user=@{username} type=command "
+                  f"text='/start'", flush=True)
+            self._handle_incoming(msg.chat_id, username, "/start")
 
         async def _on_update(update, context):
             msg = update.message
@@ -497,7 +520,9 @@ class BotTransport:
                 print("[bot] FATAL: 401 Unauthorized -- BOT_TOKEN is invalid/revoked.",
                       flush=True)
 
-        self._app.add_handler(MessageHandler(filters.ALL, _on_update))
+        self._app.add_handler(CommandHandler("start", _on_start))
+        self._app.add_handler(MessageHandler(filters.VOICE, _on_update))
+        self._app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, _on_update))
         self._app.add_error_handler(_on_error)
 
         def _run():

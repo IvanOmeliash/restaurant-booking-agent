@@ -53,9 +53,12 @@ def check_persona_outcome(cfg, name: str, status: str, agent) -> tuple[bool, lis
     joined = "\n".join(sent).lower()
 
     if name in ("friendly", "busy", "asks_name", "asks_phone", "asks_allergies",
-                "asks_bot", "multi_message", "russian"):
+                "asks_bot", "multi_message", "russian", "offers_two_alternatives"):
         if status != "CONFIRMED":
             problems.append(f"expected CONFIRMED, got {status}")
+    if name == "offers_two_alternatives":
+        if getattr(agent, "agreed_time", None) != "17:30":
+            problems.append(f"expected agreed_time 17:30, got {getattr(agent, 'agreed_time', None)}")
     if name == "confirms_and_asks_phone":
         # key assertion: the operator must have been asked for the phone BEFORE
         # any final confirmation (code-side batch guard)
@@ -85,7 +88,8 @@ def check_persona_outcome(cfg, name: str, status: str, agent) -> tuple[bool, lis
         from clock import today_london, format_date_human
         missing = validate_confirmation(sent[-1], cfg.restaurant_name,
                                         format_date_human(today_london()),
-                                        cfg.booking_time, cfg.party_size)
+                                        cfg.booking_time, cfg.party_size,
+                                        agreed_time=getattr(agent, "agreed_time", None))
         if missing:
             problems.append(f"final confirmation missing: {missing}")
     return (not problems), problems
@@ -153,6 +157,10 @@ def main(argv=None) -> int:
                     "No, do not accept any alternative time."]
         results = {}
         for name in names:
+            if name == "offers_two_alternatives":
+                scripted = ["Yes, the guest accepts 17:30."]
+            if name == "confirms_and_asks_phone":
+                scripted = ["07700900123"]
             print(f"\n{'#'*70}\n# SIMULATION persona={name}\n{'#'*70}")
             if cfg.gemini_api_key:
                 agent_llm_desc = f"GeminiLLM(model={cfg.gemini_model})"
@@ -200,10 +208,22 @@ def main(argv=None) -> int:
                                  voice_engine=maybe_voice_engine(cfg))
         transport.start_polling()
         try:
-            transport.wait_for_start()   # agent sends nothing before /start
-            status = run_one(cfg, transport)
+            while True:
+                transport.wait_for_start()   # agent sends nothing before /start
+                agent = build_agent(cfg, transport)
+                status = agent.run(persistent=True)  # re-opens after FAILED
+                transport.end_session()      # a new /start may begin a new session
+                if status != "CONFIRMED":
+                    break
+                # after CONFIRMED: answer further manager messages with at most one
+                # short polite line, until a new /start (fresh session) arrives
+                while not transport.start_in_batch:
+                    msgs = transport.receive_batch(timeout=cfg.reply_timeout_s)
+                    transport.start_in_batch = False
+                    if msgs:
+                        agent.answer_politely(msgs)
         finally:
-            transport.end_session()      # a new /start may begin a new session
+            transport.end_session()
             transport.close()
         return 0 if status == "CONFIRMED" else 1
 

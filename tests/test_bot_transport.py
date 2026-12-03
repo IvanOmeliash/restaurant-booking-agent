@@ -148,3 +148,27 @@ def test_wait_for_start_does_not_block_event_loop():
     stop.set()
     assert bt.during_wait_sample > at_wait_start, \
         "event loop was frozen while wait_for_start blocked -> polling would never consume updates"
+
+
+# -- BUG 1: /start with payload / @botname / case ----------------------------
+
+@pytest.mark.parametrize("cmd", [
+    "/start", "/start test", "/start@TableBookingAssistant_bot",
+    "/START", "/start@TableBookingAssistant_bot test", "/Start some payload",
+])
+def test_start_variants_all_begin_session(cmd):
+    t = make_transport()
+    t._handle_incoming(111, "mgr", cmd)
+    t.wait_for_start(timeout=2)          # must not time out
+    t._handle_incoming(111, "mgr", "hello after start")
+    assert t.receive_batch(timeout=1) == ["hello after start"]
+
+
+@pytest.mark.parametrize("cmd", ["/starting", "start", "start /start", "/startx"])
+def test_non_start_commands_do_not_begin_session(cmd):
+    t = make_transport()
+    t._handle_incoming(111, "mgr", cmd)
+    with pytest.raises(TimeoutError):
+        t.wait_for_start(timeout=0.2)
+    # and the text was NOT queued as a manager message (no active session)
+    assert t.receive_batch(timeout=0.1) == []

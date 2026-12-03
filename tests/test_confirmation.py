@@ -26,7 +26,16 @@ def test_missing_date_detected():
 
 def test_missing_time_detected():
     msg = "Confirmed: Vapiano Paddington, Wednesday 2 December, table for 2."
-    assert "time" in validate_confirmation(msg, RESTAURANT, DATE, TIME, SIZE)
+    assert any(m.startswith("time") for m in validate_confirmation(msg, RESTAURANT, DATE, TIME, SIZE))
+
+
+def test_confirmation_with_agreed_time():
+    # when the operator accepted 17:30, the confirmation must mention 17:30 (not 17:00)
+    good = "Confirmed: Vapiano Paddington, Wednesday 2 December at 17:30 for 2."
+    assert validate_confirmation(good, RESTAURANT, DATE, TIME, SIZE, agreed_time="17:30") == []
+    bad = "Confirmed: Vapiano Paddington, Wednesday 2 December at 17:00 for 2."
+    assert any(m.startswith("time") for m in
+               validate_confirmation(bad, RESTAURANT, DATE, TIME, SIZE, agreed_time="17:30"))
 
 
 def test_missing_party_size_detected():

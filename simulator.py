@@ -201,6 +201,24 @@ class ConfirmsAndAsksPhonePersona(Persona):
         return ["Just the phone number and we're done, please!"]
 
 
+class OffersTwoAlternativesPersona(Persona):
+    """Requested time is taken; offers two alternatives (17:30 or 18:00). If the
+    operator accepts 17:30 and the agent confirms it, the booking is made."""
+    name = "offers_two_alternatives"
+
+    def __init__(self):
+        self.n = 0
+
+    def respond(self, agent_messages):
+        self.n += 1
+        joined = " ".join(agent_messages).lower()
+        if self.n == 1:
+            return ["Hi! How can I help you today?"]
+        if "17:30" in joined and any(w in joined for w in ("accept", "yes", "ok", "confirm", "agree")):
+            return ["Perfect -- 17:30 is booked for 2 people today. See you then!"]
+        return ["Sorry, 17:00 is taken, but we do have 17:30 or 18:00 available."]
+
+
 class SilentPersona(Persona):
     """Answers once, then goes silent (tests follow-up + timeout -> failed)."""
     name = "silent"
@@ -219,7 +237,8 @@ PERSONAS: dict[str, type[Persona]] = {
     p.name: p for p in (FriendlyPersona, BusyPersona, FullyBookedPersona,
                         Offers1730Persona, AsksNamePersona, AsksPhonePersona,
                         AsksAllergiesPersona, AsksBotPersona, MultiMessagePersona,
-                        RussianPersona, SilentPersona, ConfirmsAndAsksPhonePersona)
+                        RussianPersona, SilentPersona, ConfirmsAndAsksPhonePersona,
+                        OffersTwoAlternativesPersona)
 }
 
 
@@ -246,6 +265,7 @@ PERSONA_PROMPTS = {
     "russian": "You are a restaurant manager who replies in Russian.",
     "silent": "You are a restaurant manager. Answer the first message, then go completely silent.",
     "confirms_and_asks_phone": "You are a restaurant manager. In ONE batch of two messages, first confirm the booking at the requested time, then ask for a phone number for the booking. Once the assistant provides a phone number, reply that the booking is fully confirmed and STOP asking for anything else.",
+    "offers_two_alternatives": "You are a restaurant manager. The exact requested time is taken; say so and offer two alternatives, 30 and 60 minutes later (e.g. 17:30 or 18:00 if 17:00 was requested). If the assistant says the guest accepts one of them, confirm that time. Do not accept or decline on your own.",
 }
 
 
