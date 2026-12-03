@@ -221,3 +221,12 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Project-specific: telegram sessions and chat logs
+*.session
+*.session-journal
+logs/
+
+.idea/
+*.wav
+*.ogg
