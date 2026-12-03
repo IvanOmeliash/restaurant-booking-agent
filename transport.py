@@ -427,19 +427,14 @@ class BotTransport:
         return msgs
 
     def close(self) -> None:
-        self._stop.set()
-        if self._app is not None and self._loop is not None:
-            try:
-                import asyncio
-                asyncio.run_coroutine_threadsafe(self._app.shutdown(), self._loop).result(timeout=10)
-            except Exception:
-                pass
+        self._stop.set()  # the polling loop polls this flag with asyncio.sleep
 
     # -- sending helpers (recorded for tests; sent for real when polling) -----
     def _safe_send_text(self, chat_id, text: str) -> None:
         if chat_id is None:
             return
         self.sent_log.append((chat_id, text))
+        print(f"[bot] >>> sent to chat {chat_id}: {text}", flush=True)
         if self._loop is not None and self._app is not None:
             import asyncio
             asyncio.run_coroutine_threadsafe(
@@ -475,6 +470,11 @@ class BotTransport:
             if msg is None or msg.chat is None:
                 return
             username = msg.from_user.username if msg.from_user else ""
+            mtype = "voice" if msg.voice else ("text" if msg.text else "other")
+            snippet = (msg.text or "")[:30]
+            # INFO log for every incoming update (never logs the token)
+            print(f"[bot] update: chat={msg.chat_id} user=@{username} "
+                  f"type={mtype} text={snippet!r}", flush=True)
             if msg.voice and self._voice is not None:
                 f = await context.bot.get_file(msg.voice.file_id)
                 path = await f.download_to_drive()
@@ -486,17 +486,48 @@ class BotTransport:
             else:
                 self._handle_incoming(msg.chat_id, username, msg.text or "")
 
+        async def _on_error(update, context):
+            err = context.error
+            name = type(err).__name__
+            print(f"[bot] ERROR: {name}: {err}", flush=True)
+            if name == "Conflict":
+                print("[bot] FATAL: 409 Conflict -- another process is already polling "
+                      "this bot token. Stop the other process.", flush=True)
+            elif name == "Unauthorized":
+                print("[bot] FATAL: 401 Unauthorized -- BOT_TOKEN is invalid/revoked.",
+                      flush=True)
+
         self._app.add_handler(MessageHandler(filters.ALL, _on_update))
+        self._app.add_error_handler(_on_error)
 
         def _run():
             async def _main():
                 self._loop = asyncio.get_running_loop()
                 await self._app.initialize()
                 await self._app.start()
-                await self._app.updater.start_polling(allowed_updates=["message"])
+                me = await self._app.bot.get_me()   # confirms token + gets username
+                # only printed AFTER initialize/start succeeded; never the token
+                print(f"[bot] polling started as @{me.username} (id {me.id})",
+                      flush=True)
+                # drop_pending_updates=False: consume whatever Telegram already queued
+                await self._app.updater.start_polling(
+                    allowed_updates=["message"], drop_pending_updates=False)
                 self._loop_ready.set()
-                await self._stop.wait()
-            asyncio.run(_main())
+                # MUST be a non-blocking async wait: threading.Event.wait() here
+                # would freeze this event loop and polling would never consume
+                while not self._stop.is_set():
+                    await asyncio.sleep(0.2)
+                await self._app.updater.stop()
+                await self._app.stop()
+                await self._app.shutdown()
+            try:
+                asyncio.run(_main())
+            except Exception as e:
+                # loud, never swallowed: Conflict / Unauthorized / network errors
+                print(f"[bot] FATAL polling loop error: {type(e).__name__}: {e}",
+                      flush=True)
+                self._loop_ready.set()  # unblock waiters
+                raise
 
         threading.Thread(target=_run, daemon=True).start()
         self._loop_ready.wait(timeout=30)

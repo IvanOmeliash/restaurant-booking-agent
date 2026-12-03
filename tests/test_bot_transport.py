@@ -111,3 +111,40 @@ def test_token_never_in_logs_or_sent(tmp_path):
         if p.is_file():
             assert TOKEN not in p.read_text(encoding="utf-8"), f"token leaked into {p}"
     assert all(TOKEN not in text for _, text in t.sent_log)
+
+
+def test_wait_for_start_does_not_block_event_loop():
+    """A running asyncio loop (the polling thread's loop) must keep ticking
+    while wait_for_start() blocks the main thread on the queue."""
+    import asyncio
+    import threading
+    import time
+
+    counter = {"n": 0}
+    stop = threading.Event()
+
+    def loop_thread():
+        async def tick():
+            while not stop.is_set():
+                counter["n"] += 1
+                await asyncio.sleep(0.01)
+        asyncio.run(tick())
+
+    lt = threading.Thread(target=loop_thread, daemon=True)
+    lt.start()
+    time.sleep(0.1)
+    at_wait_start = counter["n"]
+
+    bt = make_transport()
+
+    def feed_start():
+        time.sleep(0.3)               # wait_for_start is blocked here
+        during_wait = counter["n"]    # if the loop were frozen, this == at_wait_start
+        bt._handle_incoming(111, "mgr", "/start")
+        bt.during_wait_sample = during_wait
+
+    threading.Thread(target=feed_start, daemon=True).start()
+    bt.wait_for_start(timeout=5)      # blocks the MAIN thread, not the loop thread
+    stop.set()
+    assert bt.during_wait_sample > at_wait_start, \
+        "event loop was frozen while wait_for_start blocked -> polling would never consume updates"
